@@ -62,6 +62,7 @@ class BalancerDashboard:
         balancer: OpenAIAPIBalancer,
         refresh_rate: float = 1.0,
         error_threshold: int = 5,
+        sort_by: str = "default",
     ) -> None:
         """Initializes the dashboard for the given balancer.
 
@@ -69,6 +70,8 @@ class BalancerDashboard:
             balancer: The OpenAIAPIBalancer instance to monitor.
             refresh_rate: Update frequency in seconds.
             error_threshold: Consecutive errors before marking key unhealthy.
+            sort_by: Sort order for keys. Options: "default", "total", "success",
+                     "failed", "success_rate".
 
         Raises:
             ImportError: If the rich library is not installed.
@@ -82,6 +85,7 @@ class BalancerDashboard:
         self.balancer = balancer
         self.refresh_rate = refresh_rate
         self.error_threshold = error_threshold
+        self.sort_by = sort_by
 
         self.console = Console()
         self.running = False
@@ -187,6 +191,37 @@ class BalancerDashboard:
 
         return Panel(header_text, style="bold white on blue")
 
+    def _sort_metrics(self) -> list[tuple[str, KeyMetrics]]:
+        """Sort key metrics based on the configured sort order.
+
+        Returns:
+            List of (key_id, metrics) tuples sorted according to sort_by.
+        """
+        items = list(self.key_metrics.items())
+
+        if self.sort_by == "total":
+            # Sort by total requests (descending)
+            items.sort(key=lambda x: x[1].total_requests, reverse=True)
+        elif self.sort_by == "success":
+            # Sort by successful requests (descending)
+            items.sort(key=lambda x: x[1].successful_requests, reverse=True)
+        elif self.sort_by == "failed":
+            # Sort by failed requests (descending)
+            items.sort(key=lambda x: x[1].failed_requests, reverse=True)
+        elif self.sort_by == "success_rate":
+            # Sort by success rate (descending)
+            def get_success_rate(item):
+                metrics = item[1]
+                if metrics.total_requests > 0:
+                    return metrics.successful_requests / metrics.total_requests
+                return 0.0
+            items.sort(key=get_success_rate, reverse=True)
+        else:  # default
+            # Sort by original key order (key_0, key_1, key_2, ...)
+            items.sort(key=lambda x: int(x[0].split("_")[1]))
+
+        return items
+
     def _render_body(self) -> Panel:
         """Renders the main metrics table."""
         table = Table(title="API Key Metrics", expand=True)
@@ -200,8 +235,8 @@ class BalancerDashboard:
         table.add_column("Success Rate", justify="right")
         table.add_column("Last Error", style="yellow")
 
-        # Add rows for each key
-        for metrics in self.key_metrics.values():
+        # Add rows for each key (sorted)
+        for key_id, metrics in self._sort_metrics():
             # Determine status
             if not metrics.is_healthy:
                 status = Text("⚠ ERROR", style="bold red")
