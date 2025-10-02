@@ -11,3 +11,10 @@ wheels/
 
 # Logs
 balancer_logs/
+
+# Sensitive files - API keys and test logs
+api_keys.txt
+*_api_key*.txt
+openrouter_test_log.json
+*_test_log.json
+*.log
