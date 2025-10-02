@@ -41,6 +41,8 @@ class KeyMetrics:
         last_error: Last error message encountered.
         last_error_time: Timestamp of the last error.
         is_healthy: Whether the key is currently healthy.
+        is_excluded: Whether the key is automatically excluded.
+        total_tokens: Total tokens used by this key.
     """
 
     key_id: str
@@ -51,6 +53,8 @@ class KeyMetrics:
     last_error: Optional[str] = None
     last_error_time: Optional[datetime] = None
     is_healthy: bool = True
+    is_excluded: bool = False
+    total_tokens: int = 0
     worker_ids: List[int] = field(default_factory=list)
 
 
@@ -129,6 +133,9 @@ class BalancerDashboard:
         """Refreshes metrics from the balancer statistics."""
         stats = self.balancer.get_statistics()
 
+        # Get exclusion information
+        excluded_keys_list = stats.get("auto_exclusion", {}).get("excluded_keys", [])
+
         # Update per-key metrics by aggregating worker stats
         for key_id, metrics in self.key_metrics.items():
             # Find workers for this key
@@ -139,12 +146,21 @@ class BalancerDashboard:
             # Aggregate metrics
             total_processed = sum(w["processed"] for w in key_workers)
             total_failed = sum(w["failed"] for w in key_workers)
+            total_tokens = sum(w.get("total_tokens", 0) for w in key_workers)
 
             # Update metrics
             old_failed = metrics.failed_requests
             metrics.total_requests = total_processed + total_failed
             metrics.successful_requests = total_processed
             metrics.failed_requests = total_failed
+            metrics.total_tokens = total_tokens
+
+            # Check if this key is excluded
+            # Find the actual API key for this key_id
+            key_index = int(key_id.split("_")[1])
+            if key_index < len(self.balancer.api_keys):
+                actual_key = self.balancer.api_keys[key_index]
+                metrics.is_excluded = actual_key in excluded_keys_list
 
             # Check if new failures occurred
             if total_failed > old_failed:
@@ -233,26 +249,31 @@ class BalancerDashboard:
         table.add_column("Success", justify="right", style="green")
         table.add_column("Failed", justify="right", style="red")
         table.add_column("Success Rate", justify="right")
+        table.add_column("Tokens", justify="right", style="magenta")
         table.add_column("Last Error", style="yellow")
+
+        # Get warning threshold from balancer
+        warning_threshold = self.balancer.warning_success_rate * 100
 
         # Add rows for each key (sorted)
         for key_id, metrics in self._sort_metrics():
-            # Determine status
-            if not metrics.is_healthy:
-                status = Text("⚠ ERROR", style="bold red")
-            elif metrics.failed_requests > 0:
-                status = Text("⚠ WARNING", style="bold yellow")
-            else:
-                status = Text("✓ OK", style="bold green")
-
-            # Calculate success rate
+            # Calculate success rate first (needed for status determination)
             if metrics.total_requests > 0:
                 success_rate = (
                     metrics.successful_requests / metrics.total_requests * 100
                 )
                 rate_str = f"{success_rate:.1f}%"
             else:
+                success_rate = 100.0
                 rate_str = "N/A"
+
+            # Determine status - excluded takes priority
+            if metrics.is_excluded:
+                status = Text("🚫 EXCLUDED", style="bold white on red")
+            elif success_rate < warning_threshold:
+                status = Text("⚠ WARNING", style="bold yellow")
+            else:
+                status = Text("✓ OK", style="bold green")
 
             # Format last error
             if metrics.last_error and metrics.last_error_time:
@@ -262,6 +283,9 @@ class BalancerDashboard:
             else:
                 error_str = "-"
 
+            # Format token count with thousands separator
+            token_str = f"{metrics.total_tokens:,}" if metrics.total_tokens > 0 else "-"
+
             table.add_row(
                 metrics.key_id,
                 status,
@@ -269,6 +293,7 @@ class BalancerDashboard:
                 str(metrics.successful_requests),
                 str(metrics.failed_requests),
                 rate_str,
+                token_str,
                 error_str,
             )
 
@@ -278,12 +303,24 @@ class BalancerDashboard:
         """Renders the dashboard footer with warnings."""
         footer_text = Text()
 
-        # Check for unhealthy keys
-        unhealthy_keys = [
-            m.key_id for m in self.key_metrics.values() if not m.is_healthy
+        # Check for excluded keys (highest priority)
+        excluded_keys = [
+            m.key_id for m in self.key_metrics.values() if m.is_excluded
         ]
 
-        if unhealthy_keys:
+        # Check for unhealthy keys
+        unhealthy_keys = [
+            m.key_id for m in self.key_metrics.values()
+            if not m.is_healthy and not m.is_excluded
+        ]
+
+        if excluded_keys:
+            footer_text.append("🚫 EXCLUDED: ", style="bold white on red")
+            footer_text.append(
+                f"{', '.join(excluded_keys)} (auto-excluded due to high failure rate)",
+                style="red",
+            )
+        elif unhealthy_keys:
             footer_text.append("⚠ WARNING: ", style="bold red")
             footer_text.append(
                 f"Keys with errors: {', '.join(unhealthy_keys)}",
