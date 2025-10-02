@@ -105,6 +105,37 @@ class WebDashboard:
             """Get current balancer statistics with optional time window filtering and sorting."""
             return self._get_enhanced_stats(time_window=time_window, sort_by=sort_by)
 
+        @self.app.post("/api/exclusion/restore/{key_index}")
+        async def restore_key(key_index: int) -> Dict[str, Any]:
+            """Restore a specific excluded API key by index."""
+            if key_index < 0 or key_index >= len(self.balancer.api_keys):
+                return {"success": False, "error": "Invalid key index"}
+
+            api_key = self.balancer.api_keys[key_index]
+            success = self.balancer.restore_excluded_key(api_key)
+
+            if success:
+                return {
+                    "success": True,
+                    "message": f"Key {key_index} restored successfully",
+                    "key_index": key_index
+                }
+            else:
+                return {
+                    "success": False,
+                    "error": "Key is not currently excluded"
+                }
+
+        @self.app.post("/api/exclusion/restore-all")
+        async def restore_all_keys() -> Dict[str, Any]:
+            """Restore all excluded API keys."""
+            count = self.balancer.restore_all_excluded_keys()
+            return {
+                "success": True,
+                "message": f"Restored {count} key(s)",
+                "count": count
+            }
+
         @self.app.websocket("/ws")
         async def websocket_endpoint(websocket: WebSocket) -> None:
             """WebSocket endpoint for real-time updates."""
@@ -147,10 +178,13 @@ class WebDashboard:
 
                 total_processed = sum(w["processed"] for w in key_workers)
                 total_failed = sum(w["failed"] for w in key_workers)
+                prompt_tokens = sum(w.get("prompt_tokens", 0) for w in key_workers)
+                completion_tokens = sum(w.get("completion_tokens", 0) for w in key_workers)
+                total_tokens = sum(w.get("total_tokens", 0) for w in key_workers)
 
-                # Record current snapshot
+                # Record current snapshot (extended with tokens)
                 self._metrics_history[key_id].append(
-                    (current_time, total_processed, total_failed)
+                    (current_time, total_processed, total_failed, prompt_tokens, completion_tokens, total_tokens)
                 )
 
     def _calculate_windowed_metrics(
@@ -181,7 +215,7 @@ class WebDashboard:
 
             # Get the earliest point in the window (or first available)
             start_metrics = None
-            for timestamp, success, failed in history:
+            for timestamp, success, failed, prompt_tok, completion_tok, total_tok in history:
                 if timestamp >= cutoff_time:
                     start_metrics = (success, failed)
                     break
@@ -264,6 +298,17 @@ class WebDashboard:
                 key_id, window_seconds
             )
 
+            # Get token statistics for this key
+            key_workers = [
+                w for w in stats["workers"]
+                if any(worker.api_key == api_key
+                       for worker in self.balancer.workers
+                       if worker.thread_id == w["thread_id"])
+            ]
+            prompt_tokens = sum(w.get("prompt_tokens", 0) for w in key_workers)
+            completion_tokens = sum(w.get("completion_tokens", 0) for w in key_workers)
+            total_tokens_used = sum(w.get("total_tokens", 0) for w in key_workers)
+
             # Calculate success rate
             success_rate = (
                 (total_processed / total_requests * 100)
@@ -271,10 +316,16 @@ class WebDashboard:
                 else 0.0
             )
 
-            # Determine status
-            if total_failed > 0 and success_rate < 50:
-                status = "error"
-            elif total_failed > 0:
+            # Check if key is excluded
+            is_excluded = api_key in stats.get("auto_exclusion", {}).get("excluded_keys", [])
+
+            # Get warning threshold (default 90% if not configured)
+            warning_threshold = stats.get("auto_exclusion", {}).get("warning_success_rate", 0.9) * 100
+
+            # Determine status - excluded takes priority
+            if is_excluded:
+                status = "excluded"
+            elif success_rate < warning_threshold:
                 status = "warning"
             else:
                 status = "ok"
@@ -286,6 +337,10 @@ class WebDashboard:
                 "successful_requests": total_processed,
                 "failed_requests": total_failed,
                 "success_rate": round(success_rate, 1),
+                "is_excluded": is_excluded,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens_used,
             }
 
         # Sort key metrics
@@ -300,6 +355,13 @@ class WebDashboard:
                 "worker_count": len(stats["workers"]),
             },
             "keys": key_metrics,
+            "auto_exclusion": stats.get("auto_exclusion", {
+                "enabled": False,
+                "excluded_keys": [],
+                "excluded_count": 0,
+                "threshold": 0.8,
+                "time_window": 600,
+            }),
             "timestamp": datetime.now().isoformat(),
             "time_window": time_window,
             "sort_by": sort_by,
@@ -411,60 +473,77 @@ class WebDashboard:
             font-size: 18px;
         }
 
-        .metrics-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 20px;
-            margin-bottom: 20px;
-        }
-
-        .key-card {
+        .keys-table-container {
             background: white;
             padding: 20px;
             border-radius: 10px;
             box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-            position: relative;
-            overflow: hidden;
+            margin-bottom: 20px;
+            overflow-x: auto;
         }
 
-        .key-card::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 4px;
-            background: #4CAF50;
+        .keys-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 14px;
         }
 
-        .key-card.warning::before {
-            background: #FF9800;
+        .keys-table thead {
+            background: #f5f5f5;
         }
 
-        .key-card.error::before {
-            background: #F44336;
+        .keys-table th {
+            padding: 12px 16px;
+            text-align: left;
+            font-weight: 600;
+            color: #333;
+            border-bottom: 2px solid #e0e0e0;
         }
 
-        .key-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 15px;
+        .keys-table th.text-center {
+            text-align: center;
+        }
+
+        .keys-table th.text-right {
+            text-align: right;
+        }
+
+        .keys-table td {
+            padding: 12px 16px;
+            border-bottom: 1px solid #f0f0f0;
+        }
+
+        .keys-table td.text-center {
+            text-align: center;
+        }
+
+        .keys-table td.text-right {
+            text-align: right;
+        }
+
+        .keys-table tbody tr:hover {
+            background: #fafafa;
+        }
+
+        .keys-table tbody tr.excluded {
+            opacity: 0.6;
+            background: #f5f5f5;
         }
 
         .key-id {
             font-family: 'Courier New', monospace;
-            font-size: 16px;
-            font-weight: bold;
+            font-weight: 600;
             color: #333;
         }
 
         .status-badge {
+            display: inline-block;
             padding: 4px 12px;
-            border-radius: 20px;
-            font-size: 12px;
+            border-radius: 12px;
+            font-size: 11px;
             font-weight: bold;
             text-transform: uppercase;
+            white-space: nowrap;
         }
 
         .status-badge.ok {
@@ -482,28 +561,13 @@ class WebDashboard:
             color: #F44336;
         }
 
-        .metrics {
-            display: grid;
-            grid-template-columns: repeat(2, 1fr);
-            gap: 10px;
-        }
-
-        .metric {
-            padding: 10px;
-            background: #f5f5f5;
-            border-radius: 5px;
-        }
-
-        .metric-label {
-            font-size: 12px;
-            color: #666;
-            margin-bottom: 5px;
+        .status-badge.excluded {
+            background: #F5F5F5;
+            color: #616161;
         }
 
         .metric-value {
-            font-size: 20px;
-            font-weight: bold;
-            color: #333;
+            font-weight: 500;
         }
 
         .metric-value.success {
@@ -512,34 +576,6 @@ class WebDashboard:
 
         .metric-value.failed {
             color: #F44336;
-        }
-
-        .success-rate {
-            grid-column: 1 / -1;
-            margin-top: 10px;
-        }
-
-        .progress-bar {
-            width: 100%;
-            height: 8px;
-            background: #e0e0e0;
-            border-radius: 4px;
-            overflow: hidden;
-            margin-top: 5px;
-        }
-
-        .progress-fill {
-            height: 100%;
-            background: #4CAF50;
-            transition: width 0.3s ease;
-        }
-
-        .progress-fill.warning {
-            background: #FF9800;
-        }
-
-        .progress-fill.error {
-            background: #F44336;
         }
 
         .footer {
@@ -584,6 +620,8 @@ class WebDashboard:
             border-radius: 5px;
             margin-bottom: 20px;
             display: none;
+            position: relative;
+            animation: slideIn 0.3s ease-out;
         }
 
         .alert.show {
@@ -593,6 +631,136 @@ class WebDashboard:
         .alert.error {
             background: #FFEBEE;
             border-left-color: #F44336;
+        }
+
+        .alert-close {
+            position: absolute;
+            top: 50%;
+            right: 15px;
+            transform: translateY(-50%);
+            background: none;
+            border: none;
+            font-size: 20px;
+            color: #666;
+            cursor: pointer;
+            padding: 0;
+            width: 24px;
+            height: 24px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 50%;
+            transition: all 0.2s;
+        }
+
+        .alert-close:hover {
+            background: rgba(0,0,0,0.1);
+            color: #333;
+        }
+
+        @keyframes slideIn {
+            from {
+                opacity: 0;
+                transform: translateY(-10px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        .exclusion-config {
+            background: white;
+            padding: 20px 30px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            margin-bottom: 20px;
+        }
+
+        .exclusion-config h3 {
+            color: #1e3c72;
+            margin-bottom: 15px;
+            font-size: 18px;
+        }
+
+        .exclusion-info {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 15px;
+            padding: 15px;
+            background: #f5f5f5;
+            border-radius: 5px;
+        }
+
+        .exclusion-info-item {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .exclusion-info-label {
+            font-size: 12px;
+            color: #666;
+            margin-bottom: 5px;
+        }
+
+        .exclusion-info-value {
+            font-size: 16px;
+            font-weight: bold;
+            color: #333;
+        }
+
+        .exclusion-info-value.enabled {
+            color: #4CAF50;
+        }
+
+        .exclusion-info-value.disabled {
+            color: #9E9E9E;
+        }
+
+        .btn {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 5px;
+            font-size: 14px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+
+        .btn:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+        }
+
+        .btn:active {
+            transform: translateY(0);
+        }
+
+        .btn-primary {
+            background: #1e3c72;
+            color: white;
+        }
+
+        .btn-primary:hover {
+            background: #2a5298;
+        }
+
+        .btn-success {
+            background: #4CAF50;
+            color: white;
+        }
+
+        .btn-success:hover {
+            background: #45a049;
+        }
+
+        .btn-small {
+            padding: 4px 12px;
+            font-size: 12px;
+        }
+
+        .restore-all-button {
+            margin-top: 10px;
         }
     </style>
 </head>
@@ -635,12 +803,58 @@ class WebDashboard:
             </div>
         </div>
 
-        <div id="alert" class="alert">
-            <strong>⚠️ Warning:</strong> <span id="alert-message"></span>
+        <div class="exclusion-config">
+            <h3>⚙️ Auto-Exclusion Configuration</h3>
+            <div class="exclusion-info">
+                <div class="exclusion-info-item">
+                    <span class="exclusion-info-label">Status</span>
+                    <span class="exclusion-info-value" id="exclusion-enabled">Disabled</span>
+                </div>
+                <div class="exclusion-info-item">
+                    <span class="exclusion-info-label">Warning Threshold</span>
+                    <span class="exclusion-info-value" id="warning-threshold">90%</span>
+                </div>
+                <div class="exclusion-info-item">
+                    <span class="exclusion-info-label">Exclusion Threshold</span>
+                    <span class="exclusion-info-value" id="exclusion-threshold">-</span>
+                </div>
+                <div class="exclusion-info-item">
+                    <span class="exclusion-info-label">Time Window</span>
+                    <span class="exclusion-info-value" id="exclusion-window">-</span>
+                </div>
+                <div class="exclusion-info-item">
+                    <span class="exclusion-info-label">Excluded Keys</span>
+                    <span class="exclusion-info-value" id="exclusion-count">0</span>
+                </div>
+            </div>
+            <button id="restore-all-btn" class="btn btn-success restore-all-button" style="display: none;" onclick="restoreAllKeys()">
+                🔄 Restore All Excluded Keys
+            </button>
         </div>
 
-        <div class="metrics-grid" id="metrics-grid">
-            <!-- Key cards will be inserted here -->
+        <div id="alert" class="alert">
+            <strong>⚠️ Warning:</strong> <span id="alert-message"></span>
+            <button class="alert-close" onclick="closeAlert()" title="Close">&times;</button>
+        </div>
+
+        <div class="keys-table-container">
+            <table class="keys-table">
+                <thead>
+                    <tr>
+                        <th>API Key</th>
+                        <th class="text-center">Status</th>
+                        <th class="text-right">Total</th>
+                        <th class="text-right">Success</th>
+                        <th class="text-right">Failed</th>
+                        <th class="text-right">Success Rate</th>
+                        <th class="text-right">Tokens (In/Out/Total)</th>
+                        <th class="text-center">Actions</th>
+                    </tr>
+                </thead>
+                <tbody id="keys-table-body">
+                    <!-- Key rows will be inserted here -->
+                </tbody>
+            </table>
         </div>
 
         <div class="footer">
@@ -655,6 +869,42 @@ class WebDashboard:
     <script>
         let ws = null;
         let reconnectInterval = null;
+        let alertTimeout = null;
+        let previousExcludedKeys = new Set();
+        let previousUnhealthyKeys = new Set();
+
+        function closeAlert() {
+            const alert = document.getElementById('alert');
+            alert.classList.remove('show', 'error');
+            if (alertTimeout) {
+                clearTimeout(alertTimeout);
+                alertTimeout = null;
+            }
+        }
+
+        function showAlert(message, isError = false) {
+            const alert = document.getElementById('alert');
+            const alertMessage = document.getElementById('alert-message');
+
+            alertMessage.textContent = message;
+            alert.classList.add('show');
+            if (isError) {
+                alert.classList.add('error');
+            } else {
+                alert.classList.remove('error');
+            }
+
+            // Clear existing timeout
+            if (alertTimeout) {
+                clearTimeout(alertTimeout);
+            }
+
+            // Auto-hide after 5 seconds
+            alertTimeout = setTimeout(() => {
+                alert.classList.remove('show', 'error');
+                alertTimeout = null;
+            }, 5000);
+        }
 
         function connectWebSocket() {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -719,76 +969,144 @@ class WebDashboard:
             document.getElementById('pending-requests').textContent = data.summary.pending_requests;
             document.getElementById('completed-results').textContent = data.summary.completed_results;
 
+            // Update exclusion configuration
+            const exclusion = data.auto_exclusion || {};
+            const enabledEl = document.getElementById('exclusion-enabled');
+            enabledEl.textContent = exclusion.enabled ? 'Enabled' : 'Disabled';
+            enabledEl.className = 'exclusion-info-value ' + (exclusion.enabled ? 'enabled' : 'disabled');
+
+            // Update warning threshold (always shown)
+            const warningRate = exclusion.warning_success_rate || 0.9;
+            document.getElementById('warning-threshold').textContent = `${(warningRate * 100).toFixed(0)}%`;
+
+            document.getElementById('exclusion-threshold').textContent =
+                exclusion.enabled ? `${(exclusion.threshold * 100).toFixed(0)}%` : '-';
+            document.getElementById('exclusion-window').textContent =
+                exclusion.enabled ? `${exclusion.time_window}s` : '-';
+            document.getElementById('exclusion-count').textContent = exclusion.excluded_count || 0;
+
+            // Show/hide restore all button
+            const restoreAllBtn = document.getElementById('restore-all-btn');
+            if (exclusion.excluded_count > 0) {
+                restoreAllBtn.style.display = 'block';
+            } else {
+                restoreAllBtn.style.display = 'none';
+            }
+
             // Update timestamp
             const timestamp = new Date(data.timestamp);
             document.getElementById('last-update').textContent = timestamp.toLocaleTimeString();
 
-            // Update key cards
-            const grid = document.getElementById('metrics-grid');
-            grid.innerHTML = '';
+            // Update key table
+            const tbody = document.getElementById('keys-table-body');
+            tbody.innerHTML = '';
 
             const unhealthyKeys = [];
+            const excludedKeys = [];
 
             Object.values(data.keys).forEach(key => {
-                const card = createKeyCard(key);
-                grid.appendChild(card);
+                const row = createKeyRow(key, data.keys);
+                tbody.appendChild(row);
 
-                if (key.status === 'error') {
+                if (key.status === 'excluded') {
+                    excludedKeys.push(key.key_id);
+                } else if (key.status === 'error') {
                     unhealthyKeys.push(key.key_id);
                 }
             });
 
-            // Update alert
-            const alert = document.getElementById('alert');
-            const alertMessage = document.getElementById('alert-message');
+            // Update alert (only show when NEW issues appear)
+            const currentExcludedSet = new Set(excludedKeys);
+            const currentUnhealthySet = new Set(unhealthyKeys);
 
-            if (unhealthyKeys.length > 0) {
-                alertMessage.textContent = `Keys with high error rates: ${unhealthyKeys.join(', ')}`;
-                alert.classList.add('show', 'error');
-            } else {
-                alert.classList.remove('show', 'error');
+            // Check for newly excluded keys
+            const newlyExcluded = excludedKeys.filter(key => !previousExcludedKeys.has(key));
+
+            if (newlyExcluded.length > 0) {
+                // New key(s) were just excluded
+                const message = `Excluded keys (high failure rate): ${excludedKeys.join(', ')}`;
+                showAlert(message, true);
+            } else if (excludedKeys.length > 0 && previousExcludedKeys.size === 0) {
+                // First time seeing excluded keys (on page load)
+                const message = `Excluded keys (high failure rate): ${excludedKeys.join(', ')}`;
+                showAlert(message, true);
+            } else if (excludedKeys.length === 0 && previousExcludedKeys.size > 0) {
+                // All excluded keys were restored, close alert
+                closeAlert();
             }
+
+            // Check for newly unhealthy keys (only if no excluded keys to show)
+            if (excludedKeys.length === 0) {
+                const newlyUnhealthy = unhealthyKeys.filter(key => !previousUnhealthyKeys.has(key));
+
+                if (newlyUnhealthy.length > 0) {
+                    const message = `Keys with high error rates: ${unhealthyKeys.join(', ')}`;
+                    showAlert(message, false);
+                } else if (unhealthyKeys.length > 0 && previousUnhealthyKeys.size === 0) {
+                    // First time seeing unhealthy keys
+                    const message = `Keys with high error rates: ${unhealthyKeys.join(', ')}`;
+                    showAlert(message, false);
+                } else if (unhealthyKeys.length === 0 && previousUnhealthyKeys.size > 0) {
+                    // All unhealthy keys recovered
+                    closeAlert();
+                }
+            }
+
+            // Update previous state
+            previousExcludedKeys = currentExcludedSet;
+            previousUnhealthyKeys = currentUnhealthySet;
         }
 
-        function createKeyCard(key) {
-            const card = document.createElement('div');
-            card.className = `key-card ${key.status}`;
+        function createKeyRow(key, allKeys) {
+            const row = document.createElement('tr');
+            if (key.status === 'excluded') {
+                row.className = 'excluded';
+            }
 
-            const statusText = key.status === 'ok' ? '✓ OK' :
+            const statusText = key.status === 'excluded' ? '🚫 EXCLUDED' :
+                             key.status === 'ok' ? '✓ OK' :
                              key.status === 'warning' ? '⚠ Warning' :
                              '⚠ Error';
 
-            card.innerHTML = `
-                <div class="key-header">
-                    <div class="key-id">${key.key_id}</div>
-                    <div class="status-badge ${key.status}">${statusText}</div>
-                </div>
-                <div class="metrics">
-                    <div class="metric">
-                        <div class="metric-label">Total Requests</div>
-                        <div class="metric-value">${key.total_requests}</div>
-                    </div>
-                    <div class="metric">
-                        <div class="metric-label">Success</div>
-                        <div class="metric-value success">${key.successful_requests}</div>
-                    </div>
-                    <div class="metric">
-                        <div class="metric-label">Failed</div>
-                        <div class="metric-value failed">${key.failed_requests}</div>
-                    </div>
-                    <div class="metric">
-                        <div class="metric-label">Success Rate</div>
-                        <div class="metric-value">${key.success_rate}%</div>
-                    </div>
-                    <div class="success-rate">
-                        <div class="progress-bar">
-                            <div class="progress-fill ${key.status}" style="width: ${key.success_rate}%"></div>
-                        </div>
-                    </div>
-                </div>
+            // Extract key index from key_id
+            let keyIndex = -1;
+            const keysArray = Object.keys(allKeys);
+            for (let i = 0; i < keysArray.length; i++) {
+                if (allKeys[keysArray[i]].key_id === key.key_id) {
+                    keyIndex = parseInt(keysArray[i].split('_')[1]);
+                    break;
+                }
+            }
+
+            const restoreButton = key.status === 'excluded' && keyIndex >= 0 ?
+                `<button class="btn btn-success btn-small" onclick="restoreKey(${keyIndex})">
+                    🔄 Restore
+                </button>` : '-';
+
+            // Format token display
+            const promptTokens = key.prompt_tokens || 0;
+            const completionTokens = key.completion_tokens || 0;
+            const totalTokens = key.total_tokens || 0;
+            const tokenDisplay = `${promptTokens.toLocaleString()} / ${completionTokens.toLocaleString()} / ${totalTokens.toLocaleString()}`;
+
+            row.innerHTML = `
+                <td><span class="key-id">${key.key_id}</span></td>
+                <td class="text-center">
+                    <span class="status-badge ${key.status}">${statusText}</span>
+                </td>
+                <td class="text-right">${key.total_requests}</td>
+                <td class="text-right">
+                    <span class="metric-value success">${key.successful_requests}</span>
+                </td>
+                <td class="text-right">
+                    <span class="metric-value failed">${key.failed_requests}</span>
+                </td>
+                <td class="text-right">${key.success_rate}%</td>
+                <td class="text-right" style="font-family: monospace; font-size: 12px;">${tokenDisplay}</td>
+                <td class="text-center">${restoreButton}</td>
             `;
 
-            return card;
+            return row;
         }
 
         let pollingInterval = null;
@@ -812,6 +1130,56 @@ class WebDashboard:
             currentSortBy = event.target.value;
             fetchStats(); // Immediately fetch with new sort order
         });
+
+        // Restore a specific key
+        async function restoreKey(keyIndex) {
+            if (!confirm(`Are you sure you want to restore key ${keyIndex}? This will clear its failure history and re-enable monitoring.`)) {
+                return;
+            }
+
+            try {
+                const response = await fetch(`/api/exclusion/restore/${keyIndex}`, {
+                    method: 'POST',
+                });
+                const result = await response.json();
+
+                if (result.success) {
+                    console.log(`Key ${keyIndex} restored successfully`);
+                    // Immediately refresh stats to show the change
+                    fetchStats();
+                } else {
+                    alert(`Failed to restore key: ${result.error}`);
+                }
+            } catch (error) {
+                console.error('Failed to restore key:', error);
+                alert('Failed to restore key. See console for details.');
+            }
+        }
+
+        // Restore all excluded keys
+        async function restoreAllKeys() {
+            if (!confirm('Are you sure you want to restore ALL excluded keys? This will clear their failure histories and re-enable monitoring.')) {
+                return;
+            }
+
+            try {
+                const response = await fetch('/api/exclusion/restore-all', {
+                    method: 'POST',
+                });
+                const result = await response.json();
+
+                if (result.success) {
+                    console.log(`Restored ${result.count} key(s)`);
+                    // Immediately refresh stats to show the change
+                    fetchStats();
+                } else {
+                    alert('Failed to restore keys');
+                }
+            } catch (error) {
+                console.error('Failed to restore keys:', error);
+                alert('Failed to restore keys. See console for details.');
+            }
+        }
 
         // Initialize
         connectWebSocket();
