@@ -6,12 +6,14 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from queue import Empty, Queue
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 try:
     from openai import OpenAI
@@ -90,6 +92,8 @@ class WorkerThread(threading.Thread):
         request_queue: RequestQueue,
         result_queue: ResultQueue,
         retry_queue: RetryQueue,
+        base_url: Optional[str] = None,
+        **openai_kwargs: Any,
     ) -> None:
         super().__init__(daemon=True)
         self.api_key = api_key
@@ -97,10 +101,19 @@ class WorkerThread(threading.Thread):
         self.request_queue = request_queue
         self.result_queue = result_queue
         self.retry_queue = retry_queue
-        self.client = OpenAI(api_key=api_key)
+
+        # Create OpenAI client with optional base_url and extra kwargs
+        client_kwargs = {"api_key": api_key}
+        if base_url:
+            client_kwargs["base_url"] = base_url
+        client_kwargs.update(openai_kwargs)
+        self.client = OpenAI(**client_kwargs)
         self.running = True
         self.processed_count = 0
         self.failed_count = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.total_tokens = 0
         self._setup_thread_logger()
 
     def _setup_thread_logger(self) -> None:
@@ -207,10 +220,49 @@ class WorkerThread(threading.Thread):
         request.result = result
         request.status = RequestStatus.SUCCESS
         self.processed_count += 1
+
+        # Extract token usage from response
+        self._update_token_usage(result)
+
         self.result_queue.put(request)
 
         if request.callback:
             request.callback(result, error=None)
+
+    def _update_token_usage(self, result: Any) -> None:
+        """Extract and update token usage from API response.
+
+        Args:
+            result: The API response object from OpenAI.
+        """
+        try:
+            # Check if the result has a usage attribute (most OpenAI responses do)
+            if hasattr(result, 'usage') and result.usage is not None:
+                usage = result.usage
+                # Extract token counts
+                prompt_tokens = getattr(usage, 'prompt_tokens', 0)
+                completion_tokens = getattr(usage, 'completion_tokens', 0)
+                total_tokens = getattr(usage, 'total_tokens', 0)
+
+                # Update cumulative counts
+                self.prompt_tokens += prompt_tokens
+                self.completion_tokens += completion_tokens
+                self.total_tokens += total_tokens
+
+                self.logger.debug(
+                    "Thread %d: Token usage - prompt: %d, completion: %d, total: %d",
+                    self.thread_id,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                )
+        except Exception as exc:
+            # Don't fail the request if token extraction fails
+            self.logger.debug(
+                "Thread %d: Failed to extract token usage: %s",
+                self.thread_id,
+                exc,
+            )
 
     def _call_openai_api(self, method: str, params: Dict[str, Any]) -> Any:
         """Dispatches the request to the appropriate OpenAI client method."""
@@ -260,6 +312,13 @@ class OpenAIAPIBalancer:
         enable_web_dashboard: bool = False,
         web_dashboard_host: str = "127.0.0.1",
         web_dashboard_port: int = 8000,
+        enable_auto_exclusion: bool = False,
+        failure_rate_threshold: float = 0.8,
+        exclusion_time_window: int = 600,
+        min_requests_for_exclusion: int = 10,
+        warning_success_rate: float = 0.9,
+        base_url: Optional[str] = None,
+        **openai_kwargs: Any,
     ) -> None:
         """Initializes the balancer with the provided configuration.
 
@@ -273,6 +332,16 @@ class OpenAIAPIBalancer:
             enable_web_dashboard: Whether to start the web-based dashboard.
             web_dashboard_host: Host address for the web dashboard server.
             web_dashboard_port: Port number for the web dashboard server.
+            enable_auto_exclusion: Enable automatic exclusion of failing keys.
+            failure_rate_threshold: Failure rate threshold (0.0-1.0) for exclusion.
+            exclusion_time_window: Time window in seconds for failure rate calculation.
+            min_requests_for_exclusion: Minimum requests before considering exclusion.
+            warning_success_rate: Success rate threshold (0.0-1.0) for warning status.
+                Keys with success rate below this are marked as Warning.
+            base_url: Optional custom base URL for the OpenAI API client.
+                Use this for alternative endpoints like OpenRouter or Azure OpenAI.
+            **openai_kwargs: Additional arguments to pass to the OpenAI client
+                constructor (e.g., timeout, max_retries).
 
         Raises:
             ValueError: If ``api_keys`` is empty or if the configuration is
@@ -294,6 +363,22 @@ class OpenAIAPIBalancer:
         self.request_counter_lock = threading.Lock()
         self.running = True
 
+        # OpenAI client configuration
+        self.base_url = base_url
+        self.openai_kwargs = openai_kwargs
+
+        # Auto-exclusion configuration
+        self.enable_auto_exclusion = enable_auto_exclusion
+        self.failure_rate_threshold = failure_rate_threshold
+        self.exclusion_time_window = exclusion_time_window
+        self.min_requests_for_exclusion = min_requests_for_exclusion
+        self.warning_success_rate = warning_success_rate
+
+        # Auto-exclusion state
+        self.excluded_keys: Set[str] = set()
+        self.exclusion_lock = threading.Lock()
+        self._metrics_history: Dict[str, Deque[Tuple[datetime, int, int]]] = {}
+
         self.workers: List[WorkerThread] = []
         self._create_workers()
 
@@ -301,6 +386,17 @@ class OpenAIAPIBalancer:
             target=self._retry_dispatcher_loop, daemon=True
         )
         self.retry_dispatcher.start()
+
+        # Start auto-exclusion evaluator if enabled
+        self.exclusion_evaluator: Optional[threading.Thread] = None
+        if self.enable_auto_exclusion:
+            self.exclusion_evaluator = threading.Thread(
+                target=self._exclusion_evaluator_loop, daemon=True
+            )
+            self.exclusion_evaluator.start()
+            LOGGER.info("Auto-exclusion enabled (threshold=%.1f%%, window=%ds)",
+                       self.failure_rate_threshold * 100,
+                       self.exclusion_time_window)
 
         # Initialize CLI dashboard if requested
         self.dashboard: Optional[Any] = None
@@ -342,6 +438,9 @@ class OpenAIAPIBalancer:
                     "Web dashboard requested but required libraries not installed. "
                     "Install with: uv add fastapi uvicorn[standard] websockets"
                 )
+
+        # Initialize OpenAI-compatible API interface
+        self.chat = CompatibleChat(self)
 
         LOGGER.info(
             "OpenAIAPIBalancer initialized with %d workers across %d API keys",
@@ -413,6 +512,8 @@ class OpenAIAPIBalancer:
                     request_queue=self.request_queue,
                     result_queue=self.result_queue,
                     retry_queue=self.retry_queue,
+                    base_url=self.base_url,
+                    **self.openai_kwargs,
                 )
                 worker.start()
                 self.workers.append(worker)
@@ -621,10 +722,240 @@ class OpenAIAPIBalancer:
                     "processed": worker.processed_count,
                     "failed": worker.failed_count,
                     "is_alive": worker.is_alive(),
+                    "prompt_tokens": worker.prompt_tokens,
+                    "completion_tokens": worker.completion_tokens,
+                    "total_tokens": worker.total_tokens,
                 }
             )
 
+        # Add exclusion information
+        with self.exclusion_lock:
+            stats["auto_exclusion"] = {
+                "enabled": self.enable_auto_exclusion,
+                "excluded_keys": list(self.excluded_keys),
+                "excluded_count": len(self.excluded_keys),
+                "threshold": self.failure_rate_threshold,
+                "time_window": self.exclusion_time_window,
+                "warning_success_rate": self.warning_success_rate,
+            }
+
         return stats
+
+    def _update_exclusion_metrics(self) -> None:
+        """Update metrics history for exclusion evaluation."""
+        stats = self.get_statistics()
+        current_time = datetime.now()
+
+        with self.exclusion_lock:
+            for idx, api_key in enumerate(self.api_keys):
+                # Initialize history for new keys
+                if api_key not in self._metrics_history:
+                    self._metrics_history[api_key] = deque(maxlen=10000)
+
+                # Find workers for this key
+                key_workers = [
+                    w for w in stats["workers"]
+                    if any(worker.api_key == api_key and worker.thread_id == w["thread_id"]
+                           for worker in self.workers)
+                ]
+
+                total_processed = sum(w["processed"] for w in key_workers)
+                total_failed = sum(w["failed"] for w in key_workers)
+
+                # Record current snapshot
+                self._metrics_history[api_key].append(
+                    (current_time, total_processed, total_failed)
+                )
+
+    def _calculate_windowed_failure_rate(
+        self, api_key: str
+    ) -> Tuple[float, int, int]:
+        """Calculate failure rate within the exclusion time window.
+
+        Args:
+            api_key: The API key to evaluate.
+
+        Returns:
+            Tuple of (failure_rate, total_requests, failed_requests)
+        """
+        with self.exclusion_lock:
+            if api_key not in self._metrics_history or not self._metrics_history[api_key]:
+                return (0.0, 0, 0)
+
+            history = self._metrics_history[api_key]
+            cutoff_time = datetime.now() - timedelta(seconds=self.exclusion_time_window)
+
+            # Find metrics at the start of the window
+            start_metrics = None
+            for timestamp, success, failed in history:
+                if timestamp >= cutoff_time:
+                    start_metrics = (success, failed)
+                    break
+
+            if start_metrics is None:
+                # All data is within window, use first point
+                if history:
+                    start_metrics = (history[0][1], history[0][2])
+                else:
+                    return (0.0, 0, 0)
+
+            # Get latest metrics
+            end_metrics = (history[-1][1], history[-1][2])
+
+            # Calculate delta
+            success_delta = max(0, end_metrics[0] - start_metrics[0])
+            failed_delta = max(0, end_metrics[1] - start_metrics[1])
+            total_delta = success_delta + failed_delta
+
+            if total_delta == 0:
+                return (0.0, 0, 0)
+
+            failure_rate = failed_delta / total_delta
+            return (failure_rate, total_delta, failed_delta)
+
+    def _evaluate_exclusions(self) -> None:
+        """Check if any keys should be excluded based on criteria."""
+        for api_key in self.api_keys:
+            # Skip already excluded keys
+            with self.exclusion_lock:
+                if api_key in self.excluded_keys:
+                    continue
+
+            # Calculate failure rate in the time window
+            failure_rate, total_requests, failed_requests = (
+                self._calculate_windowed_failure_rate(api_key)
+            )
+
+            # Check exclusion criteria
+            if (total_requests >= self.min_requests_for_exclusion and
+                failure_rate >= self.failure_rate_threshold):
+                self._exclude_key(api_key, failure_rate, total_requests, failed_requests)
+
+    def _exclude_key(
+        self, api_key: str, failure_rate: float, total_requests: int, failed_requests: int
+    ) -> None:
+        """Mark an API key as excluded.
+
+        Args:
+            api_key: The API key to exclude.
+            failure_rate: The calculated failure rate.
+            total_requests: Total requests in the evaluation window.
+            failed_requests: Failed requests in the evaluation window.
+        """
+        with self.exclusion_lock:
+            if api_key not in self.excluded_keys:
+                self.excluded_keys.add(api_key)
+                masked_key = api_key[:8] + "..." if len(api_key) > 8 else "***"
+                LOGGER.warning(
+                    "API key %s EXCLUDED due to high failure rate: %.1f%% "
+                    "(%d/%d failed in last %ds)",
+                    masked_key,
+                    failure_rate * 100,
+                    failed_requests,
+                    total_requests,
+                    self.exclusion_time_window,
+                )
+
+    def is_key_excluded(self, api_key: str) -> bool:
+        """Check if an API key is excluded.
+
+        Args:
+            api_key: The API key to check.
+
+        Returns:
+            True if the key is excluded, False otherwise.
+        """
+        with self.exclusion_lock:
+            return api_key in self.excluded_keys
+
+    def restore_excluded_key(self, api_key: str) -> bool:
+        """Manually restore an excluded API key and clear its history.
+
+        Args:
+            api_key: The API key to restore.
+
+        Returns:
+            True if the key was successfully restored, False if it wasn't excluded.
+        """
+        with self.exclusion_lock:
+            if api_key not in self.excluded_keys:
+                LOGGER.warning(
+                    "Cannot restore key %s: not currently excluded",
+                    api_key[:8] + "..." if len(api_key) > 8 else "***"
+                )
+                return False
+
+            # Remove from excluded set
+            self.excluded_keys.remove(api_key)
+
+            # Clear metrics history for this key
+            if api_key in self._metrics_history:
+                self._metrics_history[api_key].clear()
+
+            masked_key = api_key[:8] + "..." if len(api_key) > 8 else "***"
+            LOGGER.info(
+                "API key %s RESTORED manually - metrics history cleared, "
+                "monitoring restarted",
+                masked_key
+            )
+            return True
+
+    def restore_all_excluded_keys(self) -> int:
+        """Restore all excluded API keys and clear their histories.
+
+        Returns:
+            Number of keys that were restored.
+        """
+        with self.exclusion_lock:
+            count = len(self.excluded_keys)
+            if count == 0:
+                return 0
+
+            # Clear all excluded keys and their histories
+            for api_key in list(self.excluded_keys):
+                self.excluded_keys.remove(api_key)
+                if api_key in self._metrics_history:
+                    self._metrics_history[api_key].clear()
+
+            LOGGER.info("Restored %d excluded API key(s)", count)
+            return count
+
+    def get_excluded_keys_info(self) -> list[dict[str, Any]]:
+        """Get detailed information about excluded keys.
+
+        Returns:
+            List of dictionaries containing masked key IDs and exclusion info.
+        """
+        with self.exclusion_lock:
+            excluded_info = []
+            for api_key in self.excluded_keys:
+                masked_key = api_key[:8] + "..." if len(api_key) > 8 else "***"
+
+                # Find key index
+                key_index = -1
+                try:
+                    key_index = self.api_keys.index(api_key)
+                except ValueError:
+                    pass
+
+                excluded_info.append({
+                    "api_key": api_key,  # Full key for internal use
+                    "masked_key": masked_key,
+                    "key_index": key_index,
+                })
+
+            return excluded_info
+
+    def _exclusion_evaluator_loop(self) -> None:
+        """Periodically evaluate exclusion criteria."""
+        while self.running:
+            try:
+                self._update_exclusion_metrics()
+                self._evaluate_exclusions()
+            except Exception as exc:  # pragma: no cover
+                LOGGER.error("Exclusion evaluator error: %s", exc)
+
+            time.sleep(5)  # Evaluate every 5 seconds
     
     def shutdown(self, wait: bool = True) -> None:
         """Stops the balancer and releases worker resources.
@@ -667,7 +998,111 @@ class OpenAIAPIBalancer:
         if self.retry_dispatcher.is_alive():
             self.retry_dispatcher.join(timeout=5)
 
+        # Stop exclusion evaluator if running
+        if self.exclusion_evaluator is not None and self.exclusion_evaluator.is_alive():
+            self.exclusion_evaluator.join(timeout=5)
+            LOGGER.info("Exclusion evaluator stopped")
+
         LOGGER.info("OpenAIAPIBalancer shutdown complete")
+
+
+class CompatibleChatCompletions:
+    """OpenAI-compatible chat.completions interface.
+
+    Provides a synchronous create() method that matches OpenAI's API signature
+    while internally using the balancer's asynchronous request system.
+    """
+
+    def __init__(self, balancer: OpenAIAPIBalancer) -> None:
+        """Initialize with a reference to the parent balancer.
+
+        Args:
+            balancer: The OpenAIAPIBalancer instance to use for requests.
+        """
+        self._balancer = balancer
+
+    def create(
+        self,
+        *,
+        messages: List[Dict[str, str]],
+        model: str,
+        timeout: Optional[float] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Create a chat completion (synchronous, compatible with OpenAI API).
+
+        This method provides a synchronous interface compatible with OpenAI's API:
+            response = balancer.chat.completions.create(
+                model="gpt-4",
+                messages=[{"role": "user", "content": "Hello"}]
+            )
+
+        Args:
+            messages: List of message dictionaries with 'role' and 'content'.
+            model: The model to use (e.g., "gpt-4", "gpt-3.5-turbo").
+            timeout: Maximum time to wait for the response in seconds (default: 60).
+            **kwargs: Additional parameters forwarded to OpenAI API (temperature,
+                max_tokens, etc.).
+
+        Returns:
+            The OpenAI API response object, same as calling OpenAI().chat.completions.create().
+
+        Raises:
+            TimeoutError: If the request times out.
+            Exception: If the request fails, raises the underlying API error.
+        """
+        # Handle stream parameter (not yet supported)
+        stream = kwargs.get('stream', False)
+        if stream:
+            raise NotImplementedError(
+                "Streaming is not yet supported. Set stream=False or omit the parameter."
+            )
+
+        # Submit request to balancer's queue system
+        request_id = self._balancer.submit_chat_completion(
+            messages=messages,
+            model=model,
+            **kwargs
+        )
+
+        # Wait for result (default 60 seconds if not specified)
+        result_request = self._balancer.get_result_by_id(
+            request_id,
+            timeout=timeout if timeout is not None else 60.0
+        )
+
+        if result_request is None:
+            raise TimeoutError(
+                f"Request {request_id} timed out after {timeout or 60} seconds"
+            )
+
+        # Check request status and return result or raise error
+        if result_request.status == RequestStatus.SUCCESS:
+            return result_request.result
+        else:
+            # Raise the original error from the API
+            if result_request.error:
+                raise result_request.error
+            else:
+                raise Exception(
+                    f"Request failed with status: {result_request.status}"
+                )
+
+
+class CompatibleChat:
+    """OpenAI-compatible chat interface.
+
+    Provides access to chat completions through the familiar OpenAI API structure:
+        balancer.chat.completions.create(...)
+    """
+
+    def __init__(self, balancer: OpenAIAPIBalancer) -> None:
+        """Initialize with a reference to the parent balancer.
+
+        Args:
+            balancer: The OpenAIAPIBalancer instance to use for requests.
+        """
+        self.completions = CompatibleChatCompletions(balancer)
 
 
 # Unit tests (executed when this module is run directly).
