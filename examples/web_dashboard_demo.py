@@ -38,7 +38,7 @@ class MockOpenAIClient:
         elif "warning" in api_key:
             return 0.20  # 20% failure rate - somewhat problematic
         elif "error" in api_key:
-            return 0.60  # 60% failure rate - unhealthy key
+            return 0.90  # 90% failure rate - will be auto-excluded
         else:
             return 0.10  # Default 10% failure rate
 
@@ -47,7 +47,12 @@ class MockOpenAIClient:
         return random.random() < self._error_rate
 
     def _create_success_response(self, content: str) -> MagicMock:
-        """Create a mock successful response."""
+        """Create a mock successful response with realistic token usage."""
+        # Simulate realistic token counts (roughly 4 chars per token)
+        prompt_tokens = random.randint(10, 50)
+        completion_tokens = random.randint(20, 100)
+        total_tokens = prompt_tokens + completion_tokens
+
         response = MagicMock()
         response.choices = [
             MagicMock(
@@ -58,9 +63,9 @@ class MockOpenAIClient:
         response.id = f"chatcmpl-{random.randint(1000, 9999)}"
         response.model = "gpt-4o-mini"
         response.usage = MagicMock(
-            prompt_tokens=10,
-            completion_tokens=20,
-            total_tokens=30,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
         )
         return response
 
@@ -129,15 +134,20 @@ def print_banner():
 ╔══════════════════════════════════════════════════════════════╗
 ║                                                              ║
 ║          API Key Balancer - Web Dashboard Demo              ║
+║                 (10 Keys Load Test)                          ║
 ║                                                              ║
-║  This demo simulates API requests with different success    ║
-║  rates for each key to demonstrate the web dashboard.       ║
+║  This demo simulates high-volume API requests with          ║
+║  different success rates for each key.                      ║
 ║                                                              ║
-║  Key Performance Simulation:                                ║
-║    • key-1: ~95% success (healthy)                          ║
-║    • key-2: ~80% success (some issues)                      ║
-║    • key-3: ~40% success (unhealthy - will trigger alert)   ║
-║    • key-4: 100% success (best key we want)
+║  Key Performance Simulation (10 Keys):                      ║
+║    • 1 BEST:    100% success → ✓ OK (green)                 ║
+║    • 4 HEALTHY:  95% success → ✓ OK (green)                 ║
+║    • 3 WARNING:  80% success → ⚠ WARNING (orange, <90%)     ║
+║    • 2 ERROR:    10% success → 🚫 EXCLUDED (gray, >75% fail)║
+║                                                              ║
+║  Status Thresholds:                                         ║
+║    • Warning: Success rate < 90%                            ║
+║    • Exclusion: Failure rate ≥ 75% (in 120s window)         ║
 ║                                                              ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -149,23 +159,38 @@ def print_instructions():
     instructions = """
 📋 What to watch for in the web dashboard:
 
-  1. Header - Shows total requests, workers, and pending queue
-  2. Status Cards - Color-coded for each API key:
-     • Green: Healthy (high success rate)
-     • Orange: Warning (some failures)
-     • Red: Error (high failure rate)
-  3. Metrics - Real-time stats for each key:
-     • Total requests processed
-     • Successful vs failed requests
-     • Success rate percentage with progress bar
-  4. Alert Banner - Appears when keys have high error rates
+  1. Auto-Exclusion Config Panel (NEW!) - Shows:
+     • Auto-exclusion status (Enabled/Disabled)
+     • Failure rate threshold (75%)
+     • Time window for evaluation (120s)
+     • Count of excluded keys
+  2. Header - Shows total requests, workers, and pending queue
+  3. Keys Table (10 rows) - Shows all API keys in list format:
+     • Status badges: ✓ OK / ⚠ Warning / ⚠ Error / 🚫 EXCLUDED
+     • Total, Success, Failed request counts
+     • Success Rate percentage
+     • Actions column with Restore button
+  4. Alert Banner - Shows excluded keys prominently (auto-hides after 5s)
   5. Footer - Connection status and last update time
 
-📌 Tips:
+📌 What will happen:
+  • 2 error keys will fail ~90% of requests
+  • After ~15 requests in 120s window, error keys will be EXCLUDED
+  • Excluded rows will turn gray and faded in the table
+  • "🔄 Restore" button will appear in the Actions column
+  • The system continues working with 8 remaining healthy keys!
+  • High request volume (15 req/sec) to quickly trigger exclusion
+
+💡 Interactive features to try:
+  • Click "🔄 Restore" button to manually re-enable excluded keys
+  • Click "🔄 Restore All Excluded Keys" to restore all at once
+  • Restoring clears failure history and restarts monitoring
+  • Use time window selector (5m/10m/30m/1h/etc.) for different views
+  • Use sort selector to organize by total/success/failed/rate
   • The dashboard updates automatically every second
-  • Requests are continuously submitted in the background
-  • Open multiple browser tabs to test WebSocket connections
-  • Press Ctrl+C to stop the demo
+  • Auto-exclusion checks run every 5 seconds
+
+⌨️ Press Ctrl+C to stop the demo
 
 🌐 Starting web server...
 """
@@ -180,12 +205,18 @@ def main():
     # Import after banner to avoid slow startup
     from api_key_balancer import OpenAIAPIBalancer
 
-    # Create mock API keys with different reliability
+    # Create mock API keys with different reliability (10 keys total)
     api_keys = [
-        "sk-demo-key-1-healthy",
-        "sk-demo-key-2-warning",
-        "sk-demo-key-3-error",
-        "sk-demo-key-4-best"
+        "sk-demo-key-00-best",       # 1 best: 0% failure
+        "sk-demo-key-01-healthy",    # 4 healthy: 5% failure
+        "sk-demo-key-02-healthy",
+        "sk-demo-key-03-healthy",
+        "sk-demo-key-04-healthy",
+        "sk-demo-key-05-warning",    # 3 warning: 20% failure
+        "sk-demo-key-06-warning",
+        "sk-demo-key-07-warning",
+        "sk-demo-key-08-error",      # 2 error: 90% failure (will be excluded)
+        "sk-demo-key-09-error",
     ]
 
     # Patch the OpenAI client with our mock
@@ -193,7 +224,7 @@ def main():
         "api_key_balancer.balancer.OpenAI",
         side_effect=MockOpenAIClient,
     ):
-        # Initialize balancer with web dashboard
+        # Initialize balancer with web dashboard and auto-exclusion
         balancer = OpenAIAPIBalancer(
             api_keys=api_keys,
             enable_web_dashboard=True,
@@ -201,6 +232,11 @@ def main():
             web_dashboard_port=8000,
             dashboard_refresh_rate=1.0,
             threads_per_key=1,  # One thread per key for clarity
+            enable_auto_exclusion=True,
+            failure_rate_threshold=0.75,   # 75% failure rate threshold
+            exclusion_time_window=120,     # 120 second observation window
+            min_requests_for_exclusion=15, # Need at least 15 requests
+            warning_success_rate=0.90,     # 90% success rate threshold for warning
         )
 
         try:
@@ -224,8 +260,8 @@ def main():
             ]
 
             while True:
-                # Submit a batch of requests
-                for _ in range(5):
+                # Submit a larger batch of requests (more frequent)
+                for _ in range(15):  # Increased from 5 to 15
                     message = random.choice(messages_pool)
                     balancer.submit_chat_completion(
                         messages=[{"role": "user", "content": message}],
@@ -234,12 +270,12 @@ def main():
                     )
                     request_count += 1
 
-                # Wait a bit before next batch
-                time.sleep(2)
+                # Shorter wait between batches
+                time.sleep(1)  # Reduced from 2 to 1 second
 
-                # After enough requests, slow down
-                if request_count > 30:
-                    time.sleep(5)
+                # After enough requests, slow down a bit
+                if request_count > 100:
+                    time.sleep(2)
 
         except KeyboardInterrupt:
             print("\n\n⏹️  Stopping demo...")
