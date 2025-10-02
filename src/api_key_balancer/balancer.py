@@ -257,6 +257,9 @@ class OpenAIAPIBalancer:
         threads_per_key: Optional[Any] = None,
         enable_dashboard: bool = False,
         dashboard_refresh_rate: float = 1.0,
+        enable_web_dashboard: bool = False,
+        web_dashboard_host: str = "127.0.0.1",
+        web_dashboard_port: int = 8000,
     ) -> None:
         """Initializes the balancer with the provided configuration.
 
@@ -265,8 +268,11 @@ class OpenAIAPIBalancer:
             max_queue_size: Maximum number of pending requests in the queue.
             threads_per_key: Thread configuration per API key. Accepts an int,
                 a list aligned with ``api_keys``, or a mapping keyed by API key.
-            enable_dashboard: Whether to start the real-time dashboard.
+            enable_dashboard: Whether to start the real-time CLI dashboard.
             dashboard_refresh_rate: Dashboard update frequency in seconds.
+            enable_web_dashboard: Whether to start the web-based dashboard.
+            web_dashboard_host: Host address for the web dashboard server.
+            web_dashboard_port: Port number for the web dashboard server.
 
         Raises:
             ValueError: If ``api_keys`` is empty or if the configuration is
@@ -296,7 +302,7 @@ class OpenAIAPIBalancer:
         )
         self.retry_dispatcher.start()
 
-        # Initialize dashboard if requested
+        # Initialize CLI dashboard if requested
         self.dashboard: Optional[Any] = None
         if enable_dashboard:
             try:
@@ -306,11 +312,35 @@ class OpenAIAPIBalancer:
                     self, refresh_rate=dashboard_refresh_rate
                 )
                 self.dashboard.start()
-                LOGGER.info("Dashboard started")
+                LOGGER.info("CLI Dashboard started")
             except ImportError:
                 LOGGER.warning(
                     "Dashboard requested but 'rich' library not installed. "
                     "Install with: uv add rich"
+                )
+
+        # Initialize web dashboard if requested
+        self.web_dashboard: Optional[Any] = None
+        if enable_web_dashboard:
+            try:
+                from .web_dashboard import WebDashboard
+
+                self.web_dashboard = WebDashboard(
+                    self,
+                    host=web_dashboard_host,
+                    port=web_dashboard_port,
+                    refresh_rate=dashboard_refresh_rate,
+                )
+                self.web_dashboard.start()
+                LOGGER.info(
+                    "Web Dashboard started at http://%s:%d",
+                    web_dashboard_host,
+                    web_dashboard_port,
+                )
+            except ImportError:
+                LOGGER.warning(
+                    "Web dashboard requested but required libraries not installed. "
+                    "Install with: uv add fastapi uvicorn[standard] websockets"
                 )
 
         LOGGER.info(
@@ -606,13 +636,21 @@ class OpenAIAPIBalancer:
         LOGGER.info("Shutting down OpenAIAPIBalancer...")
         self.running = False
 
-        # Stop dashboard if running
+        # Stop CLI dashboard if running
         if self.dashboard is not None:
             try:
                 self.dashboard.stop()
-                LOGGER.info("Dashboard stopped")
+                LOGGER.info("CLI Dashboard stopped")
             except Exception as exc:  # pragma: no cover - defensive cleanup
-                LOGGER.warning("Error stopping dashboard: %s", exc)
+                LOGGER.warning("Error stopping CLI dashboard: %s", exc)
+
+        # Stop web dashboard if running
+        if self.web_dashboard is not None:
+            try:
+                self.web_dashboard.stop()
+                LOGGER.info("Web Dashboard stopped")
+            except Exception as exc:  # pragma: no cover - defensive cleanup
+                LOGGER.warning("Error stopping web dashboard: %s", exc)
 
         if wait:
             self.request_queue.join()

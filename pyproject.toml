@@ -20,6 +20,11 @@ Homepage = "https://github.com/cydia2001/api_key_balancer"
 dashboard = [
     "rich>=13.0.0",
 ]
+web = [
+    "fastapi>=0.100.0",
+    "uvicorn[standard]>=0.23.0",
+    "websockets>=11.0",
+]
 dev = [
     "pytest>=7.4",
 ]
